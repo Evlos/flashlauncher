@@ -176,6 +176,17 @@ try {
     Send-Keys '^% ' 800
     $hot1 = [FLUi]::FindVisible($procId, 'Zed::Window', '<empty>')
     Check 'D1 hotkey shows popup' ($hot1 -ne [IntPtr]::Zero)
+    Focus-Window $hot1 | Out-Null
+    # Default list: recently used Calculator (count 1) ties MarkerTest; "calculator"
+    # sorts before "markertest.exe", so Enter re-copies the last result.
+    Set-Clipboard -Value 'SENTINEL_CALC_ROW'
+    Send-Keys '{ENTER}' 700
+    $clipRow = (Get-Clipboard -Raw).Trim()
+    Check 'D1b default list reuses Calculator target and copies last result' ($clipRow -eq '14') ("clip=$clipRow")
+    Check 'D1c popup stays open after Calculator target copy' ([FLUi]::FindVisible($procId, 'Zed::Window', '<empty>') -ne [IntPtr]::Zero)
+    $usageText = if (Test-Path $Usage) { Get-Content $Usage -Raw } else { '' }
+    Check 'D1d Calculator target usage count incremented' ($usageText -match '(?m)^2\t::calculator\r?$') $usageText
+    Check 'D1e Calculator last expression/result persisted' ($usageText -match '(?m)^calc\t2\+3\*4\t14\r?$') $usageText
     Send-Keys '^% ' 700
     Check 'D2 hotkey toggles popup closed' (Wait-WindowGone $procId 'Zed::Window' '<empty>' 2500)
 

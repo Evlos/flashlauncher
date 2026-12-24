@@ -14,8 +14,8 @@ use crate::layout::{
     FIELD_HEIGHT, GAP, ICON_PAD_X, ICON_SIZE, PAD, ROW_HEIGHT, TEXT_GAP_X, TEXT_PAD_R,
 };
 use crate::search::{
-    FilterResult, QueryMode, RowKind, SETTINGS_TARGET_NAME, StatusContext, StatusKind,
-    build_status, classify_query,
+    CALCULATOR_TARGET_NAME, FilterResult, QueryMode, RowKind, SETTINGS_TARGET_NAME, StatusContext,
+    StatusKind, build_status, classify_query,
 };
 
 use super::controller::Controller;
@@ -116,7 +116,7 @@ impl LauncherView {
                 .iter()
                 .filter_map(|m| match m.kind {
                     RowKind::Exe(index) => c.index.entries().get(index),
-                    RowKind::Settings => None,
+                    RowKind::Settings | RowKind::Calculator => None,
                 })
                 .map(|e| e.full_path.clone())
                 .collect();
@@ -148,6 +148,12 @@ impl LauncherView {
         let m = self.filter.matches.get(self.selected)?;
         match m.kind {
             RowKind::Settings => Some("打开设置窗口".to_string()),
+            RowKind::Calculator => self
+                .controller
+                .read(cx)
+                .usage
+                .last_calc()
+                .map(|(expr, result)| format!("上次计算：{expr} = {result}")),
             RowKind::Exe(index) => self
                 .controller
                 .read(cx)
@@ -162,6 +168,13 @@ impl LauncherView {
         matches!(
             self.filter.matches.get(self.selected),
             Some(m) if m.kind == RowKind::Settings
+        )
+    }
+
+    fn selected_is_calculator(&self) -> bool {
+        matches!(
+            self.filter.matches.get(self.selected),
+            Some(m) if m.kind == RowKind::Calculator
         )
     }
 
@@ -217,6 +230,11 @@ impl LauncherView {
                 } else {
                     "剪贴板不可用".to_string()
                 };
+                if ok {
+                    let expr = self.input.read(cx).content().trim().to_string();
+                    let controller = self.controller.clone();
+                    controller.update(cx, |c, cx| c.record_calc_use(&expr, &formatted, cx));
+                }
                 cx.notify();
             }
             QueryMode::CalcError { .. } => {
@@ -224,6 +242,7 @@ impl LauncherView {
             }
             QueryMode::Search => match self.selected_kind() {
                 Some(RowKind::Settings) => self.open_settings_and_close(window, cx),
+                Some(RowKind::Calculator) => self.activate_calculator_target(window, cx),
                 Some(RowKind::Exe(_)) => {
                     if let Some(path) = self.selected_path(cx) {
                         self.launch_path(&path, window, cx);
@@ -237,7 +256,7 @@ impl LauncherView {
     fn selected_path(&self, cx: &App) -> Option<std::path::PathBuf> {
         let m = self.filter.matches.get(self.selected)?;
         match m.kind {
-            RowKind::Settings => None,
+            RowKind::Settings | RowKind::Calculator => None,
             RowKind::Exe(index) => self
                 .controller
                 .read(cx)
@@ -267,6 +286,7 @@ impl LauncherView {
         };
         match kind {
             RowKind::Settings => self.open_settings_and_close(window, cx),
+            RowKind::Calculator => self.activate_calculator_target(window, cx),
             RowKind::Exe(index) => {
                 let Some(path) = self
                     .controller
@@ -290,6 +310,44 @@ impl LauncherView {
             c.open_settings(cx);
         });
         self.close(window, cx);
+    }
+
+    /// Re-use the Calculator target: copy the last result and count the use.
+    fn activate_calculator_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let last = {
+            let c = self.controller.read(cx);
+            c.usage
+                .last_calc()
+                .map(|(expr, result)| (expr.to_string(), result.to_string()))
+        };
+        let Some((_expr, result)) = last else {
+            self.copied = false;
+            self.note = "没有可用的计算结果".to_string();
+            cx.notify();
+            return;
+        };
+        let owner = window_hwnd(window);
+        let ok = copy_text_to_clipboard(&result, owner);
+        self.copied = ok;
+        self.note = if ok {
+            String::new()
+        } else {
+            "剪贴板不可用".to_string()
+        };
+        if ok {
+            let controller = self.controller.clone();
+            controller.update(cx, |c, cx| c.record_calc_reuse(cx));
+            self.recompute(false, cx);
+            if let Some(index) = self
+                .filter
+                .matches
+                .iter()
+                .position(|m| m.kind == RowKind::Calculator)
+            {
+                self.selected = index;
+            }
+        }
+        cx.notify();
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -347,7 +405,37 @@ impl LauncherView {
         let bg = if is_selected { POPUP.select } else { POPUP.bg };
 
         let row_kind = self.filter.matches.get(ix).map(|m| m.kind);
+        let usage_count = self.filter.matches.get(ix).map(|m| m.usage).unwrap_or(0);
         let (name, rel, icon): (String, String, AnyElement) = match row_kind {
+            Some(RowKind::Calculator) => {
+                let data = {
+                    let c = controller.read(cx);
+                    c.usage
+                        .last_calc()
+                        .map(|(expr, result)| (expr.to_string(), result.to_string()))
+                };
+                let Some((expr, result)) = data else {
+                    return div().into_any_element();
+                };
+                let calc_icon = controller.read(cx).calc_icon.clone();
+                let icon = match calc_icon {
+                    Some(image) => img(image).size(px(ICON_SIZE)).into_any_element(),
+                    None => div()
+                        .size(px(ICON_SIZE))
+                        .rounded(px(6.))
+                        .bg(hsla(if is_selected {
+                            POPUP.icon_placeholder_selected
+                        } else {
+                            POPUP.icon_placeholder
+                        }))
+                        .into_any_element(),
+                };
+                (
+                    CALCULATOR_TARGET_NAME.to_string(),
+                    format!("上次计算：{expr} = {result}"),
+                    icon,
+                )
+            }
             Some(RowKind::Settings) => {
                 let app_icon = controller.read(cx).app_icon.clone();
                 let icon = match app_icon {
@@ -436,6 +524,19 @@ impl LauncherView {
                             .child(rel),
                     ),
             )
+            .child(
+                div()
+                    .flex_none()
+                    .pl(px(8.))
+                    .text_size(px(11.))
+                    .line_height(px(14.))
+                    .text_color(hsla(if usage_count > 0 {
+                        POPUP.text
+                    } else {
+                        POPUP.dim
+                    }))
+                    .child(format!("{usage_count} 次")),
+            )
             .child(div().w(px(TEXT_PAD_R)).flex_none())
             .into_any_element()
     }
@@ -457,6 +558,7 @@ impl Render for LauncherView {
         };
         let selected_rel = self.selected_rel(cx);
         let selected_settings = self.selected_is_settings();
+        let selected_calculator = self.selected_is_calculator();
         let mode = self.mode.clone();
         let filter = self.filter.clone();
         let (status_text, status_kind) = build_status(&StatusContext {
@@ -464,6 +566,7 @@ impl Render for LauncherView {
             filter: &filter,
             selected_rel: selected_rel.as_deref(),
             selected_settings,
+            selected_calculator,
             scanning,
             has_entries,
             hotkey: &hotkey,

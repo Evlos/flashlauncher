@@ -14,7 +14,7 @@ use gpui::{
 
 use crate::config::{Config, save_config};
 use crate::icon_cache::{IconCache, render_image_from_bgra};
-use crate::launcher::generate_launcher_icon_bgra;
+use crate::launcher::{generate_calculator_icon_bgra, generate_launcher_icon_bgra};
 use crate::platform::{self, PlatformClient, PlatformEvent};
 use crate::scanner::{directories_label, scan_directories};
 use crate::search::SearchIndex;
@@ -36,6 +36,7 @@ pub struct Controller {
     pub popup_window: Option<WindowHandle<LauncherView>>,
     pub settings_window: Option<WindowHandle<SettingsView>>,
     pub app_icon: Option<Arc<RenderImage>>,
+    pub calc_icon: Option<Arc<RenderImage>>,
     popup_opening: bool,
     scan_generation: u64,
 }
@@ -72,6 +73,7 @@ impl Controller {
         prefetch_tx: Sender<Vec<PathBuf>>,
     ) -> Self {
         let app_icon = render_image_from_bgra(48, 48, generate_launcher_icon_bgra(48));
+        let calc_icon = render_image_from_bgra(48, 48, generate_calculator_icon_bgra(48));
         let usage = UsageStats::load(usage_path_for_config(&config_path));
         Self {
             config_path,
@@ -86,6 +88,7 @@ impl Controller {
             popup_window: None,
             settings_window: None,
             app_icon,
+            calc_icon,
             popup_opening: false,
             scan_generation: 0,
         }
@@ -152,6 +155,18 @@ impl Controller {
     /// Record opening the built-in Settings target and persist the count.
     pub fn record_settings_open(&mut self, cx: &mut Context<Self>) {
         self.usage.increment_settings();
+        cx.notify();
+    }
+
+    /// Record a successful calculator copy (expression/result + open count).
+    pub fn record_calc_use(&mut self, expr: &str, result: &str, cx: &mut Context<Self>) {
+        self.usage.record_calc(expr, result);
+        cx.notify();
+    }
+
+    /// Re-use the last calculator result from the default target list.
+    pub fn record_calc_reuse(&mut self, cx: &mut Context<Self>) {
+        self.usage.bump_calc();
         cx.notify();
     }
 

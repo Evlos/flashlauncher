@@ -5,16 +5,22 @@ use std::collections::HashSet;
 
 use crate::calc::{CalcOutcome, evaluate_calc, format_calc_value};
 use crate::scanner::ExeEntry;
-use crate::usage::{SETTINGS_KEY, UsageStats, path_key};
+use crate::usage::{CALC_KEY, SETTINGS_KEY, UsageStats, path_key};
 
 /// Display name and searchable keyword of the built-in Settings target.
 pub const SETTINGS_TARGET_NAME: &str = "Settings";
 const SETTINGS_TARGET_LOWER: &str = "settings";
 
+/// Display name of the built-in Calculator target shown on the default list.
+pub const CALCULATOR_TARGET_NAME: &str = "Calculator";
+const CALCULATOR_TARGET_LOWER: &str = "calculator";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowKind {
     /// Built-in command opening the Settings window.
     Settings,
+    /// Built-in recent Calculator target (default list, after first use).
+    Calculator,
     /// Index into [`SearchIndex::entries`].
     Exe(usize),
 }
@@ -99,6 +105,7 @@ impl SearchIndex {
     fn lower_name_for(&self, kind: RowKind) -> &str {
         match kind {
             RowKind::Settings => SETTINGS_TARGET_LOWER,
+            RowKind::Calculator => CALCULATOR_TARGET_LOWER,
             RowKind::Exe(index) => self
                 .entries
                 .get(index)
@@ -132,6 +139,17 @@ impl SearchIndex {
                 kind: RowKind::Settings,
                 score,
                 usage: usage.count_for_key(SETTINGS_KEY),
+            });
+        }
+
+        // The Calculator appears on the default list only after the user has
+        // copied at least one result; it then ranks with every other target.
+        let calc_usage = usage.count_for_key(CALC_KEY);
+        if needle.is_empty() && calc_usage > 0 && usage.last_calc().is_some() {
+            matches.push(Match {
+                kind: RowKind::Calculator,
+                score: 0,
+                usage: calc_usage,
             });
         }
 
@@ -203,6 +221,7 @@ pub struct StatusContext<'a> {
     pub filter: &'a FilterResult,
     pub selected_rel: Option<&'a str>,
     pub selected_settings: bool,
+    pub selected_calculator: bool,
     pub scanning: bool,
     pub has_entries: bool,
     pub hotkey: &'a str,
@@ -267,6 +286,12 @@ pub fn build_status(ctx: &StatusContext<'_>) -> (String, StatusKind) {
             }
             let enter_hint = if ctx.selected_settings {
                 "Enter 打开设置"
+            } else if ctx.selected_calculator {
+                if ctx.copied {
+                    "已复制到剪贴板"
+                } else {
+                    "Enter 复制结果"
+                }
             } else {
                 "Enter 启动"
             };
@@ -276,6 +301,12 @@ pub fn build_status(ctx: &StatusContext<'_>) -> (String, StatusKind) {
             ));
 
             let mut text = ctx.selected_rel.unwrap_or("").to_string();
+            if !ctx.note.is_empty() {
+                text.push_str(FULL_SPACE);
+                text.push('(');
+                text.push_str(ctx.note);
+                text.push(')');
+            }
             if !text.is_empty() {
                 text.push_str(FULL_SPACE);
                 text.push('—');
@@ -328,6 +359,7 @@ mod tests {
     fn display_name<'a>(idx: &'a SearchIndex, m: &Match) -> &'a str {
         match m.kind {
             RowKind::Settings => SETTINGS_TARGET_NAME,
+            RowKind::Calculator => CALCULATOR_TARGET_NAME,
             RowKind::Exe(i) => idx.entries()[i].name.as_str(),
         }
     }
@@ -515,6 +547,68 @@ mod tests {
     }
 
     #[test]
+    fn calculator_joins_default_list_only_after_successful_copy() {
+        let idx = SearchIndex::new(vec![
+            entry(r"D:\Install", r"Notepad.exe"),
+            entry(r"D:\Install", r"Settings.exe"),
+        ]);
+        let mut usage = UsageStats::empty();
+
+        // Never used: no Calculator target on the default list.
+        let r = idx.filter("", 200, &usage);
+        assert!(r.matches.iter().all(|m| m.kind != RowKind::Calculator));
+        assert_eq!(r.total, 3); // 2 exes + Settings target
+
+        // A copy records usage + last expression/result.
+        usage.record_calc("2+3*4", "14");
+        let r = idx.filter("", 200, &usage);
+        assert_eq!(r.total, 4);
+        let calc = r
+            .matches
+            .iter()
+            .find(|m| m.kind == RowKind::Calculator)
+            .expect("Calculator target");
+        assert_eq!(calc.usage, 1);
+        assert_eq!(calc.score, 0);
+        assert_eq!(usage.last_calc(), Some(("2+3*4", "14")));
+
+        // Non-empty queries do not inject the Calculator target.
+        for query in ["c", "calc", "calculator", "2+3*4"] {
+            let r = idx.filter(query, 200, &usage);
+            assert!(
+                r.matches.iter().all(|m| m.kind != RowKind::Calculator),
+                "{query:?}"
+            );
+        }
+
+        // It participates in the same open-count ranking as other targets.
+        usage.increment_path(&PathBuf::from(r"D:\Install\Notepad.exe"));
+        usage.increment_path(&PathBuf::from(r"D:\Install\Notepad.exe"));
+        let r = idx.filter("", 200, &usage);
+        assert_eq!(display_name(&idx, &r.matches[0]), "Notepad.exe");
+        assert_eq!(r.matches[0].usage, 2);
+        assert_eq!(r.matches[1].kind, RowKind::Calculator);
+        assert_eq!(r.matches[1].usage, 1);
+
+        // Truncation still happens after ranking.
+        let r = idx.filter("", 1, &usage);
+        assert_eq!(r.total, 4);
+        assert_eq!(display_name(&idx, &r.matches[0]), "Notepad.exe");
+    }
+
+    #[test]
+    fn calculator_row_reports_usage_and_last_result_for_rendering() {
+        let mut usage = UsageStats::empty();
+        assert_eq!(usage.last_calc(), None);
+        usage.record_calc("2+3*4", "14");
+        assert_eq!(usage.count_for_calc(), 1);
+        assert_eq!(usage.last_calc(), Some(("2+3*4", "14")));
+        usage.bump_calc();
+        assert_eq!(usage.count_for_calc(), 2);
+        assert_eq!(usage.last_calc(), Some(("2+3*4", "14")));
+    }
+
+    #[test]
     fn exact_exe_wins_over_calculator() {
         let idx = sample_index();
         // 2+2.exe exists -> launch intent, not calculator.
@@ -550,6 +644,7 @@ mod tests {
             filter: &filter,
             selected_rel: Some("bin\\Notepad.exe"),
             selected_settings: false,
+            selected_calculator: false,
             scanning: false,
             has_entries: true,
             hotkey: "Alt+Space",
@@ -571,6 +666,7 @@ mod tests {
             filter: &filter,
             selected_rel: Some("a.exe"),
             selected_settings: false,
+            selected_calculator: false,
             scanning: false,
             has_entries: true,
             hotkey: "Alt+Space",
@@ -587,6 +683,7 @@ mod tests {
             filter: &filter,
             selected_rel: Some("打开设置窗口"),
             selected_settings: true,
+            selected_calculator: false,
             scanning: false,
             has_entries: true,
             hotkey: "Alt+Space",
@@ -597,6 +694,26 @@ mod tests {
         assert_eq!(kind, StatusKind::Normal);
         assert!(text.starts_with("打开设置窗口\u{3000}—\u{3000}"));
         assert!(text.contains("Enter 打开设置"));
+        assert!(!text.contains("Enter 启动"));
+
+        // Built-in Calculator row shows last expression/result and copy hint.
+        let filter = run(&idx, "", 200);
+        let (text, kind) = build_status(&StatusContext {
+            mode: &mode,
+            filter: &filter,
+            selected_rel: Some("上次计算：2+3*4 = 14"),
+            selected_settings: false,
+            selected_calculator: true,
+            scanning: false,
+            has_entries: true,
+            hotkey: "Alt+Space",
+            dirs_label: r"D:\Install",
+            copied: true,
+            note: "",
+        });
+        assert_eq!(kind, StatusKind::Normal);
+        assert!(text.starts_with("上次计算：2+3*4 = 14\u{3000}—\u{3000}"));
+        assert!(text.contains("已复制到剪贴板"));
         assert!(!text.contains("Enter 启动"));
     }
 
@@ -609,6 +726,7 @@ mod tests {
             filter: &empty,
             selected_rel: None,
             selected_settings: false,
+            selected_calculator: false,
             scanning: true,
             has_entries: false,
             hotkey: "Alt+Space",
@@ -623,6 +741,7 @@ mod tests {
             filter: &empty,
             selected_rel: None,
             selected_settings: false,
+            selected_calculator: false,
             scanning: false,
             has_entries: false,
             hotkey: "Alt+Space",
@@ -637,6 +756,7 @@ mod tests {
             filter: &empty,
             selected_rel: None,
             selected_settings: false,
+            selected_calculator: false,
             scanning: false,
             has_entries: true,
             hotkey: "Alt+Space",
@@ -659,6 +779,7 @@ mod tests {
             filter: &empty,
             selected_rel: None,
             selected_settings: false,
+            selected_calculator: false,
             scanning: false,
             has_entries: true,
             hotkey: "Alt+Space",
@@ -677,6 +798,7 @@ mod tests {
             filter: &empty,
             selected_rel: None,
             selected_settings: false,
+            selected_calculator: false,
             scanning: false,
             has_entries: true,
             hotkey: "Alt+Space",
@@ -691,6 +813,7 @@ mod tests {
             filter: &empty,
             selected_rel: None,
             selected_settings: false,
+            selected_calculator: false,
             scanning: false,
             has_entries: true,
             hotkey: "Alt+Space",
@@ -709,6 +832,7 @@ mod tests {
             filter: &empty,
             selected_rel: None,
             selected_settings: false,
+            selected_calculator: false,
             scanning: false,
             has_entries: true,
             hotkey: "Alt+Space",

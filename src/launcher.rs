@@ -208,6 +208,45 @@ pub fn generate_launcher_icon_bgra(size: u32) -> Vec<u8> {
     px
 }
 
+/// Generate `size x size` BGRA pixels (straight alpha) for the Calculator
+/// target icon: a white equals sign on a teal rounded square.
+pub fn generate_calculator_icon_bgra(size: u32) -> Vec<u8> {
+    let size_f = size as f64;
+    let mut px = vec![0u8; (size as usize) * (size as usize) * 4];
+    let corner = size_f * 0.22;
+    let bar_x0 = size_f * 0.27;
+    let bar_x1 = size_f * 0.73;
+    let bar_thickness = (1.5_f64).max(size_f * 0.085);
+    let bar_y1 = size_f * 0.39;
+    let bar_y2 = size_f * 0.61;
+
+    for y in 0..size {
+        for x in 0..size {
+            let fx = x as f64 + 0.5;
+            let fy = y as f64 + 0.5;
+
+            // Rounded square background.
+            let dx = (corner - fx).max(fx - (size_f - corner)).max(0.0);
+            let dy = (corner - fy).max(fy - (size_f - corner)).max(0.0);
+            if dx * dx + dy * dy > corner * corner {
+                continue;
+            }
+
+            let white_bars = (bar_x0..=bar_x1).contains(&fx)
+                && ((fy - bar_y1).abs() <= bar_thickness / 2.0
+                    || (fy - bar_y2).abs() <= bar_thickness / 2.0);
+            let mut bgra = [0x74u8, 0x8B, 0x2E, 0xFF]; // teal square (#2E8B74)
+            if white_bars {
+                bgra = [0xFF, 0xFF, 0xFF, 0xFF];
+            }
+
+            let off = ((y as usize) * (size as usize) + x as usize) * 4;
+            px[off..off + 4].copy_from_slice(&bgra);
+        }
+    }
+    px
+}
+
 /// Create an HICON from straight-alpha BGRA pixels.
 pub fn create_hicon_from_bgra(size: u32, bgra: &[u8]) -> Option<HICON> {
     let w = size as i32;
@@ -533,6 +572,24 @@ mod tests {
             .filter(|p| p[0] == 255 && p[1] == 255 && p[2] == 255 && p[3] == 255)
             .count();
         assert!(white_count > 10, "white_count={white_count}");
+    }
+
+    #[test]
+    fn generated_calculator_icon_has_equals_bars() {
+        let size = 32u32;
+        let px = generate_calculator_icon_bgra(size);
+        assert_eq!(px.len(), 32 * 32 * 4);
+        assert_eq!(px[3], 0, "corner must be transparent");
+        let white_count = px
+            .chunks_exact(4)
+            .filter(|p| p[0] == 255 && p[1] == 255 && p[2] == 255 && p[3] == 255)
+            .count();
+        assert!(white_count > 20, "white_count={white_count}");
+        let teal_count = px
+            .chunks_exact(4)
+            .filter(|p| p[0] == 0x74 && p[1] == 0x8B && p[2] == 0x2E && p[3] == 255)
+            .count();
+        assert!(teal_count > 100, "teal_count={teal_count}");
     }
 
     #[test]
