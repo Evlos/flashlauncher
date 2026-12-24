@@ -2,7 +2,7 @@
 //! platform client and window handles; coordinates scanning, hotkey changes,
 //! popup/settings windows and tray events.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_channel::Sender;
@@ -18,6 +18,7 @@ use crate::launcher::generate_launcher_icon_bgra;
 use crate::platform::{self, PlatformClient, PlatformEvent};
 use crate::scanner::{directories_label, scan_directories};
 use crate::search::SearchIndex;
+use crate::usage::{UsageStats, usage_path_for_config};
 
 use super::launcher_view::LauncherView;
 use super::settings_view::SettingsView;
@@ -26,6 +27,7 @@ pub struct Controller {
     pub config_path: PathBuf,
     pub config: Config,
     pub index: SearchIndex,
+    pub usage: UsageStats,
     pub scanning: bool,
     pub effective_hotkey: String,
     pub icons: Arc<IconCache>,
@@ -70,11 +72,13 @@ impl Controller {
         prefetch_tx: Sender<Vec<PathBuf>>,
     ) -> Self {
         let app_icon = render_image_from_bgra(48, 48, generate_launcher_icon_bgra(48));
+        let usage = UsageStats::load(usage_path_for_config(&config_path));
         Self {
             config_path,
             effective_hotkey: config.hotkey.clone(),
             config,
             index: SearchIndex::empty(),
+            usage,
             scanning: false,
             icons,
             prefetch_tx,
@@ -137,6 +141,18 @@ impl Controller {
                 cx.notify();
             }
         }
+    }
+
+    /// Record a successful executable launch and persist the count.
+    pub fn record_exe_open(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.usage.increment_path(path);
+        cx.notify();
+    }
+
+    /// Record opening the built-in Settings target and persist the count.
+    pub fn record_settings_open(&mut self, cx: &mut Context<Self>) {
+        self.usage.increment_settings();
+        cx.notify();
     }
 
     pub fn on_icons_ready(&mut self, cx: &mut Context<Self>) {

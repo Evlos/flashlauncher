@@ -14,6 +14,7 @@ use crate::icon_cache::IconCache;
 use crate::layout::{compute_row_layout, scale};
 use crate::scanner::scan_directories;
 use crate::search::SearchIndex;
+use crate::usage::UsageStats;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliAction {
@@ -813,12 +814,13 @@ pub fn run_bench_mode(cfg: &Config, dpi_arg: Option<u32>) -> i32 {
 
     // 2. Filtering.
     let index = SearchIndex::new(entries);
+    let usage = UsageStats::empty();
     for key in ["", "a", "s", "ex", "setup"] {
         let reps = 20;
         let t0 = Instant::now();
         let mut hits = 0usize;
         for _ in 0..reps {
-            hits = index.filter(key, cfg.max_results).total;
+            hits = index.filter(key, cfg.max_results, &usage).total;
         }
         let per = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
         out.push_str(&format!(

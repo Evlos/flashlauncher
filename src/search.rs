@@ -1,21 +1,36 @@
-//! Filtering, ranking, query classification (Settings / calculator / search)
+//! Filtering, usage-based ranking, query classification (calculator / search)
 //! and status-bar text formatting. Pure logic, unit-tested without GPUI.
 
 use std::collections::HashSet;
 
 use crate::calc::{CalcOutcome, evaluate_calc, format_calc_value};
 use crate::scanner::ExeEntry;
+use crate::usage::{SETTINGS_KEY, UsageStats, path_key};
+
+/// Display name and searchable keyword of the built-in Settings target.
+pub const SETTINGS_TARGET_NAME: &str = "Settings";
+const SETTINGS_TARGET_LOWER: &str = "settings";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowKind {
+    /// Built-in command opening the Settings window.
+    Settings,
+    /// Index into [`SearchIndex::entries`].
+    Exe(usize),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Match {
-    pub index: usize,
+    pub kind: RowKind,
     /// 0 = name prefix, 1 = name contains, 2 = relative path contains.
     pub score: u8,
+    /// Persisted open count; primary sort key (descending).
+    pub usage: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilterResult {
-    /// Total number of matching entries before `MaxResults` truncation.
+    /// Total number of matching targets before `MaxResults` truncation.
     pub total: usize,
     /// Matches shown in the list (already truncated to `MaxResults`).
     pub matches: Vec<Match>,
@@ -35,19 +50,23 @@ impl FilterResult {
 pub struct SearchIndex {
     entries: Vec<ExeEntry>,
     exact_bases: HashSet<String>,
+    usage_keys: Vec<String>,
 }
 
 impl SearchIndex {
     pub fn new(entries: Vec<ExeEntry>) -> Self {
         let mut exact_bases = HashSet::with_capacity(entries.len());
+        let mut usage_keys = Vec::with_capacity(entries.len());
         for e in &entries {
             let lower = &e.lower_name;
             let base = lower.strip_suffix(".exe").unwrap_or(lower);
             exact_bases.insert(base.to_string());
+            usage_keys.push(path_key(&e.full_path));
         }
         Self {
             entries,
             exact_bases,
+            usage_keys,
         }
     }
 
@@ -77,24 +96,47 @@ impl SearchIndex {
         self.exact_bases.contains(&lower)
     }
 
-    /// Filter and rank entries.
-    ///
-    /// * empty query → all entries in index order, truncated to `max_results`
-    /// * non-empty → case-insensitive matching with three score tiers
-    ///   (name prefix, name contains, relative path contains), ties broken by
-    ///   lowercase file name; stable ordering for identical keys.
-    pub fn filter(&self, query: &str, max_results: usize) -> FilterResult {
-        if query.is_empty() {
-            let total = self.entries.len();
-            let shown = total.min(max_results);
-            let matches = (0..shown).map(|index| Match { index, score: 0 }).collect();
-            return FilterResult { total, matches };
+    fn lower_name_for(&self, kind: RowKind) -> &str {
+        match kind {
+            RowKind::Settings => SETTINGS_TARGET_LOWER,
+            RowKind::Exe(index) => self
+                .entries
+                .get(index)
+                .map(|e| e.lower_name.as_str())
+                .unwrap_or(""),
         }
+    }
 
+    /// Filter and rank targets (executables plus the built-in Settings target).
+    ///
+    /// * matching is case-insensitive: name prefix, name contains, relative
+    ///   path contains; Settings matches its keyword the same way a file name
+    ///   does (prefix / contains), never exact-only
+    /// * empty query → every target
+    /// * order: persisted open count descending, then match score, then
+    ///   lowercase name; stable for identical keys
+    /// * truncation to `max_results` happens after ranking
+    pub fn filter(&self, query: &str, max_results: usize, usage: &UsageStats) -> FilterResult {
         let needle = query.to_lowercase();
         let mut matches: Vec<Match> = Vec::new();
+
+        let settings_score = if needle.is_empty() || SETTINGS_TARGET_LOWER.starts_with(&needle) {
+            Some(0)
+        } else if SETTINGS_TARGET_LOWER.contains(&needle) {
+            Some(1)
+        } else {
+            None
+        };
+        if let Some(score) = settings_score {
+            matches.push(Match {
+                kind: RowKind::Settings,
+                score,
+                usage: usage.count_for_key(SETTINGS_KEY),
+            });
+        }
+
         for (index, e) in self.entries.iter().enumerate() {
-            let score = if e.lower_name.starts_with(&needle) {
+            let score = if needle.is_empty() || e.lower_name.starts_with(&needle) {
                 0
             } else if e.lower_name.contains(&needle) {
                 1
@@ -103,32 +145,28 @@ impl SearchIndex {
             } else {
                 continue;
             };
-            matches.push(Match { index, score });
+            matches.push(Match {
+                kind: RowKind::Exe(index),
+                score,
+                usage: usage.count_for_key(&self.usage_keys[index]),
+            });
         }
         let total = matches.len();
         matches.sort_by(|a, b| {
-            a.score.cmp(&b.score).then_with(|| {
-                self.entries[a.index]
-                    .lower_name
-                    .cmp(&self.entries[b.index].lower_name)
-            })
+            b.usage
+                .cmp(&a.usage)
+                .then_with(|| a.score.cmp(&b.score))
+                .then_with(|| self.lower_name_for(a.kind).cmp(self.lower_name_for(b.kind)))
         });
         matches.truncate(max_results);
         FilterResult { total, matches }
     }
 }
 
-/// Recognition of the special "Settings" command typed into the launcher box.
-pub fn is_settings_command(input: &str) -> bool {
-    input.trim().eq_ignore_ascii_case("settings")
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueryMode {
     /// Plain file search.
     Search,
-    /// Special command: open the Settings window.
-    Settings,
     /// Recognized expression that evaluated to a value.
     CalcValue { value_bits: u64, formatted: String },
     /// Recognized expression with an error.
@@ -137,11 +175,9 @@ pub enum QueryMode {
 
 /// Decide how the current input should be interpreted.
 ///
-/// Precedence: Settings command > exact EXE base name > calculator > search.
+/// Precedence: exact EXE base name > calculator > search. The Settings target
+/// is an ordinary search result, not a special query mode.
 pub fn classify_query(index: &SearchIndex, input: &str) -> QueryMode {
-    if is_settings_command(input) {
-        return QueryMode::Settings;
-    }
     if index.has_exact_exe_base(input) {
         return QueryMode::Search;
     }
@@ -166,6 +202,7 @@ pub struct StatusContext<'a> {
     pub mode: &'a QueryMode,
     pub filter: &'a FilterResult,
     pub selected_rel: Option<&'a str>,
+    pub selected_settings: bool,
     pub scanning: bool,
     pub has_entries: bool,
     pub hotkey: &'a str,
@@ -179,12 +216,6 @@ const FULL_SPACE: &str = "\u{3000}";
 /// Build the status bar text and its color class.
 pub fn build_status(ctx: &StatusContext<'_>) -> (String, StatusKind) {
     match ctx.mode {
-        QueryMode::Settings => (
-            format!(
-                "Settings{FULL_SPACE}—{FULL_SPACE}打开设置窗口{FULL_SPACE}{FULL_SPACE}Enter 打开设置{FULL_SPACE}{FULL_SPACE}Esc 关闭"
-            ),
-            StatusKind::Normal,
-        ),
         QueryMode::CalcValue { formatted, .. } => {
             let mut t = format!("= {formatted}");
             if !ctx.note.is_empty() {
@@ -234,8 +265,13 @@ pub fn build_status(ctx: &StatusContext<'_>) -> (String, StatusKind) {
                     ctx.filter.total
                 ));
             }
+            let enter_hint = if ctx.selected_settings {
+                "Enter 打开设置"
+            } else {
+                "Enter 启动"
+            };
             extra.push_str(&format!(
-                "{FULL_SPACE}{} 呼出{FULL_SPACE}↑↓ 选择{FULL_SPACE}Enter 启动{FULL_SPACE}Esc 关闭",
+                "{FULL_SPACE}{} 呼出{FULL_SPACE}↑↓ 选择{FULL_SPACE}{enter_hint}{FULL_SPACE}Esc 关闭",
                 ctx.hotkey
             ));
 
@@ -281,17 +317,27 @@ mod tests {
         ])
     }
 
+    fn empty_usage() -> UsageStats {
+        UsageStats::empty()
+    }
+
+    fn run(idx: &SearchIndex, query: &str, max: usize) -> FilterResult {
+        idx.filter(query, max, &empty_usage())
+    }
+
+    fn display_name<'a>(idx: &'a SearchIndex, m: &Match) -> &'a str {
+        match m.kind {
+            RowKind::Settings => SETTINGS_TARGET_NAME,
+            RowKind::Exe(i) => idx.entries()[i].name.as_str(),
+        }
+    }
+
     #[test]
     fn scores_prefix_contains_then_path_and_sorts_stably() {
         let idx = sample_index();
-        let r = idx.filter("note", 200);
+        let r = run(&idx, "note", 200);
         assert_eq!(r.total, 3);
-        // prefix first: Notepad.exe is not a prefix? "notepad.exe" starts with "note" yes.
-        let names: Vec<&str> = r
-            .matches
-            .iter()
-            .map(|m| idx.entries()[m.index].name.as_str())
-            .collect();
+        let names: Vec<&str> = r.matches.iter().map(|m| display_name(&idx, m)).collect();
         // Two name-prefix matches, tie-broken by lowercase name ("-" sorts before ".").
         assert_eq!(names[0], "notepad-plus.exe");
         assert_eq!(names[1], "Notepad.exe");
@@ -301,16 +347,16 @@ mod tests {
         assert_eq!(names[2], "Editor.exe");
         assert_eq!(r.matches[2].score, 2);
 
-        let r = idx.filter("editor", 200);
+        let r = run(&idx, "editor", 200);
         assert_eq!(r.total, 1);
-        assert_eq!(idx.entries()[r.matches[0].index].name, "Editor.exe");
+        assert_eq!(display_name(&idx, &r.matches[0]), "Editor.exe");
 
-        let r = idx.filter("bin\\note", 200);
+        let r = run(&idx, "bin\\note", 200);
         assert_eq!(r.total, 1);
         assert_eq!(r.matches[0].score, 2);
 
         // Case-insensitive.
-        let r = idx.filter("NOTE", 200);
+        let r = run(&idx, "NOTE", 200);
         assert_eq!(r.total, 3);
     }
 
@@ -320,26 +366,28 @@ mod tests {
             entry(r"D:\X", r"zz-alpha.exe"),
             entry(r"D:\X", r"alpha.exe"),
         ]);
-        let r = idx.filter("a", 200);
+        let r = run(&idx, "a", 200);
         assert_eq!(r.matches.len(), 2);
         // Both contain "a": alpha.exe sorts before zz-alpha.exe.
-        assert_eq!(idx.entries()[r.matches[0].index].name, "alpha.exe");
-        assert_eq!(idx.entries()[r.matches[1].index].name, "zz-alpha.exe");
+        assert_eq!(display_name(&idx, &r.matches[0]), "alpha.exe");
+        assert_eq!(display_name(&idx, &r.matches[1]), "zz-alpha.exe");
     }
 
     #[test]
-    fn empty_query_returns_all_up_to_limit_and_reports_total() {
+    fn empty_query_returns_all_targets_up_to_limit_and_reports_total() {
         let idx = sample_index();
-        let r = idx.filter("", 3);
-        assert_eq!(r.total, 7);
+        let r = run(&idx, "", 3);
+        // 7 executables + the built-in Settings target.
+        assert_eq!(r.total, 8);
         assert_eq!(r.matches.len(), 3);
-        assert!(r.matches.iter().all(|m| m.score == 0 && m.index < 3));
+        assert!(r.matches.iter().all(|m| m.score == 0));
 
-        let r = idx.filter("", 200);
-        assert_eq!(r.total, 7);
-        assert_eq!(r.matches.len(), 7);
+        let r = run(&idx, "", 200);
+        assert_eq!(r.total, 8);
+        assert_eq!(r.matches.len(), 8);
+        assert!(r.matches.iter().any(|m| m.kind == RowKind::Settings));
 
-        let r = idx.filter("nomatch", 200);
+        let r = run(&idx, "nomatch", 200);
         assert_eq!(r.total, 0);
         assert!(r.matches.is_empty());
     }
@@ -347,8 +395,8 @@ mod tests {
     #[test]
     fn unicode_case_insensitive_search() {
         let idx = SearchIndex::new(vec![entry(r"D:\X", r"中文工具.exe")]);
-        assert_eq!(idx.filter("中文", 200).total, 1);
-        assert_eq!(idx.filter("工具", 200).total, 1);
+        assert_eq!(run(&idx, "中文", 200).total, 1);
+        assert_eq!(run(&idx, "工具", 200).total, 1);
     }
 
     #[test]
@@ -365,14 +413,105 @@ mod tests {
     }
 
     #[test]
-    fn settings_command_wins_even_if_exe_exists() {
+    fn settings_is_a_partial_case_insensitive_search_target() {
         let idx = sample_index();
-        for input in ["Settings", "settings", "  SETTINGS  ", "SeTtInGs"] {
-            assert_eq!(classify_query(&idx, input), QueryMode::Settings);
+        for (input, expected_score) in [
+            ("Settings", 0),
+            ("settings", 0),
+            ("SeTtInGs", 0),
+            ("sett", 0),
+            ("SET", 0),
+            ("ings", 1),
+            ("TiNg", 1),
+        ] {
+            let r = run(&idx, input, 200);
+            let m = r
+                .matches
+                .iter()
+                .find(|m| m.kind == RowKind::Settings)
+                .unwrap_or_else(|| panic!("Settings target missing for {input:?}"));
+            assert_eq!(m.score, expected_score, "{input:?}");
         }
-        assert!(!is_settings_command("Settings2"));
-        assert!(!is_settings_command("setting"));
-        assert!(!is_settings_command("my settings"));
+
+        // Unrelated queries never inject the Settings target.
+        for input in ["settings2", "settingx", "my settings", "xyz"] {
+            let r = run(&idx, input, 200);
+            assert!(
+                r.matches.iter().all(|m| m.kind != RowKind::Settings),
+                "{input:?}"
+            );
+        }
+
+        // Settings is no longer a special query mode; the popup stays in search.
+        for input in ["Settings", "sett", "SET"] {
+            assert_eq!(classify_query(&idx, input), QueryMode::Search, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn open_count_is_primary_sort_key() {
+        let idx = sample_index();
+        let mut usage = UsageStats::empty();
+        // bin\Notepad.exe (prefix match) gets 1 open, tools\notepad-plus.exe gets 3.
+        usage.increment_path(&PathBuf::from(r"D:\Install\bin\Notepad.exe"));
+        usage.increment_path(&PathBuf::from(r"D:\Install\tools\notepad-plus.exe"));
+        usage.increment_path(&PathBuf::from(r"D:\Install\tools\notepad-plus.exe"));
+        usage.increment_path(&PathBuf::from(r"D:\Install\tools\notepad-plus.exe"));
+        // note\Editor.exe (path match, score 2) gets the highest count.
+        for _ in 0..4 {
+            usage.increment_path(&PathBuf::from(r"D:\Install\note\Editor.exe"));
+        }
+
+        let r = idx.filter("note", 200, &usage);
+        let names: Vec<&str> = r.matches.iter().map(|m| display_name(&idx, m)).collect();
+        // Most-opened first even when its match score is worse.
+        assert_eq!(names, vec!["Editor.exe", "notepad-plus.exe", "Notepad.exe"]);
+        assert_eq!(r.matches[0].usage, 4);
+        assert_eq!(r.matches[0].score, 2);
+        assert_eq!(r.matches[1].usage, 3);
+        assert_eq!(r.matches[2].usage, 1);
+
+        // Truncation happens after usage ranking.
+        let r = idx.filter("note", 1, &usage);
+        assert_eq!(r.total, 3);
+        assert_eq!(display_name(&idx, &r.matches[0]), "Editor.exe");
+    }
+
+    #[test]
+    fn settings_usage_count_joins_ranking() {
+        let idx = sample_index();
+        let mut usage = UsageStats::empty();
+        usage.increment_settings();
+        usage.increment_settings();
+        usage.increment_path(&PathBuf::from(r"D:\Install\Settings.exe"));
+
+        let r = idx.filter("settings", 200, &usage);
+        assert_eq!(r.total, 2);
+        assert_eq!(r.matches[0].kind, RowKind::Settings);
+        assert_eq!(r.matches[0].usage, 2);
+        assert_eq!(r.matches[1].kind, RowKind::Exe(5));
+
+        // Higher Settings count wins on an empty query too.
+        let r = idx.filter("", 200, &usage);
+        assert_eq!(r.matches[0].kind, RowKind::Settings);
+
+        // Incrementing the executable pushes it above Settings.
+        usage.increment_path(&PathBuf::from(r"D:\Install\Settings.exe"));
+        usage.increment_path(&PathBuf::from(r"D:\Install\Settings.exe"));
+        usage.increment_path(&PathBuf::from(r"D:\Install\Settings.exe"));
+        let r = idx.filter("settings", 200, &usage);
+        assert_eq!(r.matches[0].kind, RowKind::Exe(5));
+        assert_eq!(r.matches[0].usage, 4);
+        assert_eq!(r.matches[1].kind, RowKind::Settings);
+    }
+
+    #[test]
+    fn settings_target_rows_are_selectable_when_no_exe_matches() {
+        let idx = SearchIndex::new(vec![entry(r"D:\Install", r"7-Zip.exe")]);
+        let r = run(&idx, "sett", 200);
+        assert_eq!(r.total, 1);
+        assert_eq!(r.matches[0].kind, RowKind::Settings);
+        assert_eq!(r.matches[0].score, 0);
     }
 
     #[test]
@@ -389,7 +528,7 @@ mod tests {
     #[test]
     fn classify_non_expressions_as_search() {
         let idx = sample_index();
-        for input in ["7-Zip", "x86", "pi", "2", "notepad", ""] {
+        for input in ["7-Zip", "x86", "pi", "2", "notepad", "Settings", "sett", ""] {
             assert_eq!(classify_query(&idx, input), QueryMode::Search, "{input:?}");
         }
         match classify_query(&idx, "1/0") {
@@ -404,12 +543,13 @@ mod tests {
     #[test]
     fn status_text_wording() {
         let idx = sample_index();
-        let filter = idx.filter("note", 200);
+        let filter = run(&idx, "note", 200);
         let mode = QueryMode::Search;
         let (text, kind) = build_status(&StatusContext {
             mode: &mode,
             filter: &filter,
             selected_rel: Some("bin\\Notepad.exe"),
+            selected_settings: false,
             scanning: false,
             has_entries: true,
             hotkey: "Alt+Space",
@@ -424,12 +564,13 @@ mod tests {
         assert!(text.contains("Enter 启动"));
         assert!(text.contains("Esc 关闭"));
 
-        // Truncation hint.
-        let filter = idx.filter("", 3);
+        // Truncation hint (7 executables + Settings target = 8).
+        let filter = run(&idx, "", 3);
         let (text, _) = build_status(&StatusContext {
             mode: &mode,
             filter: &filter,
             selected_rel: Some("a.exe"),
+            selected_settings: false,
             scanning: false,
             has_entries: true,
             hotkey: "Alt+Space",
@@ -437,7 +578,26 @@ mod tests {
             copied: false,
             note: "",
         });
-        assert!(text.contains("(前 3 / 7 项)"));
+        assert!(text.contains("(前 3 / 8 项)"));
+
+        // Built-in Settings row shows the open-settings hint.
+        let filter = run(&idx, "sett", 200);
+        let (text, kind) = build_status(&StatusContext {
+            mode: &mode,
+            filter: &filter,
+            selected_rel: Some("打开设置窗口"),
+            selected_settings: true,
+            scanning: false,
+            has_entries: true,
+            hotkey: "Alt+Space",
+            dirs_label: r"D:\Install",
+            copied: false,
+            note: "",
+        });
+        assert_eq!(kind, StatusKind::Normal);
+        assert!(text.starts_with("打开设置窗口\u{3000}—\u{3000}"));
+        assert!(text.contains("Enter 打开设置"));
+        assert!(!text.contains("Enter 启动"));
     }
 
     #[test]
@@ -448,6 +608,7 @@ mod tests {
             mode: &mode,
             filter: &empty,
             selected_rel: None,
+            selected_settings: false,
             scanning: true,
             has_entries: false,
             hotkey: "Alt+Space",
@@ -461,6 +622,7 @@ mod tests {
             mode: &mode,
             filter: &empty,
             selected_rel: None,
+            selected_settings: false,
             scanning: false,
             has_entries: false,
             hotkey: "Alt+Space",
@@ -474,6 +636,7 @@ mod tests {
             mode: &mode,
             filter: &empty,
             selected_rel: None,
+            selected_settings: false,
             scanning: false,
             has_entries: true,
             hotkey: "Alt+Space",
@@ -495,6 +658,7 @@ mod tests {
             mode: &mode,
             filter: &empty,
             selected_rel: None,
+            selected_settings: false,
             scanning: false,
             has_entries: true,
             hotkey: "Alt+Space",
@@ -512,6 +676,7 @@ mod tests {
             mode: &mode,
             filter: &empty,
             selected_rel: None,
+            selected_settings: false,
             scanning: false,
             has_entries: true,
             hotkey: "Alt+Space",
@@ -525,6 +690,7 @@ mod tests {
             mode: &mode,
             filter: &empty,
             selected_rel: None,
+            selected_settings: false,
             scanning: false,
             has_entries: true,
             hotkey: "Alt+Space",
@@ -542,6 +708,7 @@ mod tests {
             mode: &mode,
             filter: &empty,
             selected_rel: None,
+            selected_settings: false,
             scanning: false,
             has_entries: true,
             hotkey: "Alt+Space",

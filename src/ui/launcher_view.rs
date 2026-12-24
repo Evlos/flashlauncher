@@ -14,7 +14,8 @@ use crate::layout::{
     FIELD_HEIGHT, GAP, ICON_PAD_X, ICON_SIZE, PAD, ROW_HEIGHT, TEXT_GAP_X, TEXT_PAD_R,
 };
 use crate::search::{
-    FilterResult, QueryMode, StatusContext, StatusKind, build_status, classify_query,
+    FilterResult, QueryMode, RowKind, SETTINGS_TARGET_NAME, StatusContext, StatusKind,
+    build_status, classify_query,
 };
 
 use super::controller::Controller;
@@ -99,11 +100,7 @@ impl LauncherView {
     }
 
     fn rows_count(&self) -> usize {
-        if matches!(self.mode, QueryMode::Settings) {
-            1
-        } else {
-            self.filter.matches.len()
-        }
+        self.filter.matches.len()
     }
 
     fn recompute(&mut self, reset_selection: bool, cx: &mut Context<Self>) {
@@ -113,18 +110,17 @@ impl LauncherView {
         let (mode, filter, prefetch_paths) = {
             let c = self.controller.read(cx);
             let mode = classify_query(&c.index, &query);
-            if matches!(mode, QueryMode::Settings) {
-                (mode, FilterResult::empty(), Vec::new())
-            } else {
-                let filter = c.index.filter(&query, c.config.max_results);
-                let paths: Vec<std::path::PathBuf> = filter
-                    .matches
-                    .iter()
-                    .filter_map(|m| c.index.entries().get(m.index))
-                    .map(|e| e.full_path.clone())
-                    .collect();
-                (mode, filter, paths)
-            }
+            let filter = c.index.filter(&query, c.config.max_results, &c.usage);
+            let paths: Vec<std::path::PathBuf> = filter
+                .matches
+                .iter()
+                .filter_map(|m| match m.kind {
+                    RowKind::Exe(index) => c.index.entries().get(index),
+                    RowKind::Settings => None,
+                })
+                .map(|e| e.full_path.clone())
+                .collect();
+            (mode, filter, paths)
         };
 
         if query_changed {
@@ -149,16 +145,28 @@ impl LauncherView {
     }
 
     fn selected_rel(&self, cx: &App) -> Option<String> {
-        if matches!(self.mode, QueryMode::Settings) {
-            return None;
-        }
         let m = self.filter.matches.get(self.selected)?;
-        self.controller
-            .read(cx)
-            .index
-            .entries()
-            .get(m.index)
-            .map(|e| e.rel_path.clone())
+        match m.kind {
+            RowKind::Settings => Some("打开设置窗口".to_string()),
+            RowKind::Exe(index) => self
+                .controller
+                .read(cx)
+                .index
+                .entries()
+                .get(index)
+                .map(|e| e.rel_path.clone()),
+        }
+    }
+
+    fn selected_is_settings(&self) -> bool {
+        matches!(
+            self.filter.matches.get(self.selected),
+            Some(m) if m.kind == RowKind::Settings
+        )
+    }
+
+    fn selected_kind(&self) -> Option<RowKind> {
+        self.filter.matches.get(self.selected).map(|m| m.kind)
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -200,7 +208,6 @@ impl LauncherView {
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.mode.clone() {
-            QueryMode::Settings => self.open_settings_and_close(window, cx),
             QueryMode::CalcValue { formatted, .. } => {
                 let owner = window_hwnd(window);
                 let ok = copy_text_to_clipboard(&formatted, owner);
@@ -215,56 +222,73 @@ impl LauncherView {
             QueryMode::CalcError { .. } => {
                 cx.notify();
             }
-            QueryMode::Search => {
-                if let Some(path) = self.selected_path(cx) {
-                    self.launch_path(&path, window, cx);
+            QueryMode::Search => match self.selected_kind() {
+                Some(RowKind::Settings) => self.open_settings_and_close(window, cx),
+                Some(RowKind::Exe(_)) => {
+                    if let Some(path) = self.selected_path(cx) {
+                        self.launch_path(&path, window, cx);
+                    }
                 }
-            }
+                None => {}
+            },
         }
     }
 
     fn selected_path(&self, cx: &App) -> Option<std::path::PathBuf> {
         let m = self.filter.matches.get(self.selected)?;
-        self.controller
-            .read(cx)
-            .index
-            .entries()
-            .get(m.index)
-            .map(|e| e.full_path.clone())
+        match m.kind {
+            RowKind::Settings => None,
+            RowKind::Exe(index) => self
+                .controller
+                .read(cx)
+                .index
+                .entries()
+                .get(index)
+                .map(|e| e.full_path.clone()),
+        }
     }
 
     fn launch_path(&mut self, path: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
         let owner = window_hwnd(window);
         match launch_exe(path, owner) {
-            Ok(()) => self.close(window, cx),
+            Ok(()) => {
+                let path = path.to_path_buf();
+                self.controller
+                    .update(cx, |c, cx| c.record_exe_open(&path, cx));
+                self.close(window, cx);
+            }
             Err(err) => show_launch_error(owner, &err),
         }
     }
 
     fn launch_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.mode, QueryMode::Settings) {
-            self.open_settings_and_close(window, cx);
+        let Some(kind) = self.filter.matches.get(ix).map(|m| m.kind) else {
             return;
+        };
+        match kind {
+            RowKind::Settings => self.open_settings_and_close(window, cx),
+            RowKind::Exe(index) => {
+                let Some(path) = self
+                    .controller
+                    .read(cx)
+                    .index
+                    .entries()
+                    .get(index)
+                    .map(|e| e.full_path.clone())
+                else {
+                    return;
+                };
+                self.launch_path(&path, window, cx);
+            }
         }
-        let Some(m) = self.filter.matches.get(ix) else {
-            return;
-        };
-        let Some(path) = self
-            .controller
-            .read(cx)
-            .index
-            .entries()
-            .get(m.index)
-            .map(|e| e.full_path.clone())
-        else {
-            return;
-        };
-        self.launch_path(&path, window, cx);
     }
 
     fn open_settings_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let controller = self.controller.clone();
-        controller.update(cx, |c, cx| c.open_settings(cx));
+        controller.update(cx, |c, cx| {
+            c.record_settings_open(cx);
+            c.open_settings(cx);
+        });
         self.close(window, cx);
     }
 
@@ -284,14 +308,6 @@ impl LauncherView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.mode, QueryMode::Settings) {
-            if event.click_count >= 2 {
-                self.open_settings_and_close(window, cx);
-            } else {
-                self.focus_input(window, cx);
-            }
-            return;
-        }
         if ix >= self.filter.matches.len() {
             return;
         }
@@ -325,58 +341,59 @@ impl LauncherView {
         .detach();
     }
 
-    fn render_row(
-        &mut self,
-        ix: usize,
-        cx: &mut Context<Self>,
-        settings_mode: bool,
-        selected: usize,
-    ) -> AnyElement {
+    fn render_row(&mut self, ix: usize, cx: &mut Context<Self>, selected: usize) -> AnyElement {
         let controller = self.controller.clone();
         let is_selected = ix == selected;
         let bg = if is_selected { POPUP.select } else { POPUP.bg };
 
-        let (name, rel, icon): (String, String, AnyElement) = if settings_mode {
-            let app_icon = controller.read(cx).app_icon.clone();
-            let icon = match app_icon {
-                Some(image) => img(image).size(px(ICON_SIZE)).into_any_element(),
-                None => div()
-                    .size(px(ICON_SIZE))
-                    .rounded(px(6.))
-                    .bg(hsla(if is_selected {
-                        POPUP.icon_placeholder_selected
-                    } else {
-                        POPUP.icon_placeholder
-                    }))
-                    .into_any_element(),
-            };
-            ("Settings".to_string(), "打开设置窗口".to_string(), icon)
-        } else {
-            let data = {
-                let c = controller.read(cx);
-                self.filter.matches.get(ix).and_then(|m| {
+        let row_kind = self.filter.matches.get(ix).map(|m| m.kind);
+        let (name, rel, icon): (String, String, AnyElement) = match row_kind {
+            Some(RowKind::Settings) => {
+                let app_icon = controller.read(cx).app_icon.clone();
+                let icon = match app_icon {
+                    Some(image) => img(image).size(px(ICON_SIZE)).into_any_element(),
+                    None => div()
+                        .size(px(ICON_SIZE))
+                        .rounded(px(6.))
+                        .bg(hsla(if is_selected {
+                            POPUP.icon_placeholder_selected
+                        } else {
+                            POPUP.icon_placeholder
+                        }))
+                        .into_any_element(),
+                };
+                (
+                    SETTINGS_TARGET_NAME.to_string(),
+                    "打开设置窗口".to_string(),
+                    icon,
+                )
+            }
+            Some(RowKind::Exe(entry_index)) => {
+                let data = {
+                    let c = controller.read(cx);
                     c.index
                         .entries()
-                        .get(m.index)
+                        .get(entry_index)
                         .map(|e| (e.name.clone(), e.rel_path.clone(), e.full_path.clone()))
-                })
-            };
-            let Some((name, rel, full_path)) = data else {
-                return div().into_any_element();
-            };
-            let icon = match controller.read(cx).icons.peek(&full_path) {
-                Some(image) => img(image).size(px(ICON_SIZE)).into_any_element(),
-                None => div()
-                    .size(px(ICON_SIZE))
-                    .rounded(px(4.))
-                    .bg(hsla(if is_selected {
-                        POPUP.icon_placeholder_selected
-                    } else {
-                        POPUP.icon_placeholder
-                    }))
-                    .into_any_element(),
-            };
-            (name, rel, icon)
+                };
+                let Some((name, rel, full_path)) = data else {
+                    return div().into_any_element();
+                };
+                let icon = match controller.read(cx).icons.peek(&full_path) {
+                    Some(image) => img(image).size(px(ICON_SIZE)).into_any_element(),
+                    None => div()
+                        .size(px(ICON_SIZE))
+                        .rounded(px(4.))
+                        .bg(hsla(if is_selected {
+                            POPUP.icon_placeholder_selected
+                        } else {
+                            POPUP.icon_placeholder
+                        }))
+                        .into_any_element(),
+                };
+                (name, rel, icon)
+            }
+            None => return div().into_any_element(),
         };
 
         div()
@@ -428,7 +445,6 @@ impl Render for LauncherView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let controller = self.controller.clone();
         let rows_count = self.rows_count();
-        let settings_mode = matches!(self.mode, QueryMode::Settings);
 
         let (dirs_label, hotkey, scanning, has_entries) = {
             let c = controller.read(cx);
@@ -440,12 +456,14 @@ impl Render for LauncherView {
             )
         };
         let selected_rel = self.selected_rel(cx);
+        let selected_settings = self.selected_is_settings();
         let mode = self.mode.clone();
         let filter = self.filter.clone();
         let (status_text, status_kind) = build_status(&StatusContext {
             mode: &mode,
             filter: &filter,
             selected_rel: selected_rel.as_deref(),
+            selected_settings,
             scanning,
             has_entries,
             hotkey: &hotkey,
@@ -472,7 +490,7 @@ impl Render for LauncherView {
                           _window: &mut Window,
                           cx: &mut Context<Self>| {
                         range
-                            .map(|ix| this.render_row(ix, cx, settings_mode, selected_idx))
+                            .map(|ix| this.render_row(ix, cx, selected_idx))
                             .collect::<Vec<AnyElement>>()
                     },
                 ),

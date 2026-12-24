@@ -5,7 +5,7 @@
 #   powershell -ExecutionPolicy Bypass -File tests\ui_smoke.ps1 [-Exe <path>]
 #
 # Covers: popup show/filter/launch/hide, single instance re-show, calculator
-# clipboard copy, global hotkey toggle, blur auto-hide, "Settings" command,
+# clipboard copy, global hotkey toggle, blur auto-hide, partial "Settings" keyword,
 # Settings validation + add directory + hotkey/max-results/recursive edits,
 # config persistence, new hotkey registration, close/reopen settings.
 
@@ -43,6 +43,7 @@ public class FLUi {
   [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
   [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e);
 
@@ -94,6 +95,19 @@ function Wait-WindowGone([uint32]$pidValue, [string]$cls, [string]$title, [int]$
     }
     return $false
 }
+function Focus-Window([IntPtr]$h, [int]$timeoutMs = 3000) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
+        [FLUi]::SetForegroundWindow($h) | Out-Null
+        if ([FLUi]::GetForegroundWindow() -eq $h) {
+            # GPUI finishes activation/focus one frame after the window becomes visible.
+            Start-Sleep -Milliseconds 350
+            return $true
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    return $false
+}
 function Send-Keys([string]$keys, [int]$waitMs = 400) {
     [System.Windows.Forms.SendKeys]::SendWait($keys)
     Start-Sleep -Milliseconds $waitMs
@@ -122,6 +136,7 @@ if (Test-Path $Marker) { Remove-Item $Marker -Force }
 $Tmp = Join-Path $env:TEMP ("flashlauncher-ui-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $Tmp | Out-Null
 $Cfg = Join-Path $Tmp 'flashlauncher.ini'
+$Usage = Join-Path $Tmp 'flashlauncher.usage'
 $ini = "[Launcher]`r`nDirectory=$Fixtures`r`nHotkey=Ctrl+Alt+Space`r`nMaxResults=200`r`nRecursive=1`r`n"
 [System.IO.File]::WriteAllText($Cfg, $ini, (New-Object System.Text.UTF8Encoding($false)))
 
@@ -132,12 +147,14 @@ try {
     Check 'A1 popup shown on startup (--show)' ($popup -ne [IntPtr]::Zero)
     Check 'A2 process alive' ([bool](Get-Process -Id $procId -ErrorAction SilentlyContinue))
 
-    [FLUi]::SetForegroundWindow($popup) | Out-Null
+    Focus-Window $popup | Out-Null
     Send-Keys 'marker' 500
     Send-Keys '{ENTER}' 1400
     Check 'A3 Enter launched MarkerTest.exe' (Test-Path $Marker)
     Check 'A4 popup hidden after launch' (Wait-WindowGone $procId 'Zed::Window' '<empty>' 2500)
     Check 'A5 process alive after launch' ([bool](Get-Process -Id $procId -ErrorAction SilentlyContinue))
+    $usageText = if (Test-Path $Usage) { Get-Content $Usage -Raw } else { '' }
+    Check 'A6 usage count persisted for launched target' ($usageText -match '(?m)^1\t.*markertest\.exe\r?$') $usageText
     if (Test-Path $Marker) { Remove-Item $Marker -Force }
 
     $second = Start-Process -FilePath $Exe -ArgumentList '--config', $Cfg -PassThru
@@ -147,7 +164,7 @@ try {
     Check 'B2 second instance re-shows existing popup' ($popup2 -ne [IntPtr]::Zero)
 
     Set-Clipboard -Value 'SENTINEL_NOT_THE_ANSWER'
-    [FLUi]::SetForegroundWindow($popup2) | Out-Null
+    Focus-Window $popup2 | Out-Null
     Send-Keys '2{+}3*4' 600
     Send-Keys '{ENTER}' 700
     $clip = (Get-Clipboard -Raw).Trim()
@@ -165,15 +182,16 @@ try {
     # Settings command from the input box.
     Send-Keys '^% ' 800
     $popup3 = Wait-Window $procId 'Zed::Window' '<empty>' 3000
-    [FLUi]::SetForegroundWindow($popup3) | Out-Null
-    Send-Keys 'Settings' 500
+    Focus-Window $popup3 | Out-Null
+    Send-Keys 'SETT' 500
     Send-Keys '{ENTER}' 1200
     $settings = Wait-Window $procId 'Zed::Window' 'Settings' 4000
-    Check 'E1 typing Settings + Enter opens Settings window' ($settings -ne [IntPtr]::Zero)
+    Check 'E1 typing partial case-insensitive SETT + Enter opens Settings window' ($settings -ne [IntPtr]::Zero)
     Check 'E2 popup hidden when Settings opens' ([FLUi]::FindVisible($procId, 'Zed::Window', '<empty>') -eq [IntPtr]::Zero)
+    $usageText = if (Test-Path $Usage) { Get-Content $Usage -Raw } else { '' }
+    Check 'E2b Settings usage count persisted' ($usageText -match '(?m)^1\t::settings\r?$') $usageText
 
-    [FLUi]::SetForegroundWindow($settings) | Out-Null
-    Start-Sleep -Milliseconds 300
+    Focus-Window $settings | Out-Null
     # Invalid hotkey (no modifier) must be rejected and keep the window open.
     Click-Logical $settings 607 410
     Select-All-Type 'K'
@@ -219,24 +237,23 @@ try {
     # Close Settings with X, reopen, close with Esc.
     Send-Keys '^+ ' 800
     $p5 = Wait-Window $procId 'Zed::Window' '<empty>' 3000
-    [FLUi]::SetForegroundWindow($p5) | Out-Null
-    Send-Keys 'Settings' 400
+    Focus-Window $p5 | Out-Null
+    Send-Keys 'sett' 400
     Send-Keys '{ENTER}' 1200
     $settings2 = Wait-Window $procId 'Zed::Window' 'Settings' 4000
-    [FLUi]::SetForegroundWindow($settings2) | Out-Null
-    Start-Sleep -Milliseconds 250
+    Focus-Window $settings2 | Out-Null
     Click-Logical $settings2 757 18      # close (X) caption button
     Check 'H1 Settings closes via titlebar X' (Wait-WindowGone $procId 'Zed::Window' 'Settings' 3000)
     Check 'H2 app alive after X close' ([bool](Get-Process -Id $procId -ErrorAction SilentlyContinue))
 
     Send-Keys '^+ ' 800
     $p6 = Wait-Window $procId 'Zed::Window' '<empty>' 3000
-    [FLUi]::SetForegroundWindow($p6) | Out-Null
-    Send-Keys 'Settings' 400
+    Focus-Window $p6 | Out-Null
+    Send-Keys 'tings' 400
     Send-Keys '{ENTER}' 1200
     $settings3 = Wait-Window $procId 'Zed::Window' 'Settings' 4000
     Check 'H3 Settings reopens after X close' ($settings3 -ne [IntPtr]::Zero)
-    [FLUi]::SetForegroundWindow($settings3) | Out-Null
+    Focus-Window $settings3 | Out-Null
     Send-Keys '{ESC}' 700
     Check 'H4 Settings closes via Esc' (Wait-WindowGone $procId 'Zed::Window' 'Settings' 3000)
     Check 'H5 app alive at end' ([bool](Get-Process -Id $procId -ErrorAction SilentlyContinue))

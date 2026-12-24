@@ -9,4 +9,5 @@ TODO.md
 # Local / test artifacts
 *.log
 flashlauncher.ini
+*.usage
 tests/fixtures/**/marker.txt
