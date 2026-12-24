@@ -1,0 +1,12 @@
+# Analysis / planning notes (explicitly not tracked)
+TODO.md
+
+# Build output
+/target/
+/_probe/
+/_inspect/
+
+# Local / test artifacts
+*.log
+flashlauncher.ini
+tests/fixtures/**/marker.txt
